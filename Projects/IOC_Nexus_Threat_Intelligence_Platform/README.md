@@ -141,6 +141,23 @@ VT_API_KEY=replace_with_your_key
 
 Never commit `.env` to GitHub.
 
+## Start everything at once
+
+```powershell
+.\start_ioc_nexus.ps1
+```
+
+Opens the API, the dashboard and the live Windows monitor in three PowerShell windows,
+waits until the API and dashboard answer, then opens http://localhost:8501. Close a
+window (or press Ctrl+C in it) to stop that part.
+
+- `-Restart` stops IOC Nexus processes that are already running, then starts again.
+- `-NoMonitor` starts only the API and dashboard (no VirusTotal lookups).
+- `-Interval 16 -MaxNewIps 1` are the monitor defaults; one new lookup per 16-second
+  cycle fits the free VirusTotal budget of 4 per minute.
+
+The sections below start each part on its own.
+
 ## Run the API
 
 ```powershell
