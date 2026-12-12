@@ -31,6 +31,7 @@ def main() -> None:
     path = Path(args.incident)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.setdefault("observation_source", f"cli:{path.name}")
         incident = IncidentInput.model_validate(payload)
     except FileNotFoundError:
         raise SystemExit(f"Incident file not found: {path}")

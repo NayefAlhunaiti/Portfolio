@@ -24,6 +24,7 @@ def main() -> None:
     args = parser.parse_args()
 
     payload = json.loads(Path(args.incident).read_text(encoding="utf-8"))
+    payload.setdefault("observation_source", f"cli:{Path(args.incident).name}")
     incident = IncidentInput.model_validate(payload)
 
     result = SmartAnalysisService(

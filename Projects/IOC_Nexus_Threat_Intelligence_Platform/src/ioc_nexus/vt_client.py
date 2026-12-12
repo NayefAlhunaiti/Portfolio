@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+import threading
 import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,6 +24,60 @@ def has_real_api_key(value: str | None) -> bool:
     return bool(key and key not in PLACEHOLDER_API_KEYS)
 
 
+class VTCache:
+    """Persistent cache of VirusTotal answers, so each IP is looked up once per TTL
+    across monitor/collector restarts. Only real answers (a report or "not found")
+    are cached; failures are never cached so they get retried."""
+
+    def __init__(self, path: str | Path = "data/vt_cache.db", ttl_hours: float | None = None):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.ttl = timedelta(hours=ttl_hours if ttl_hours is not None else float(os.getenv("VT_CACHE_TTL_HOURS", "24")))
+        with sqlite3.connect(self.path) as c:
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS vt_reports (ip TEXT PRIMARY KEY, report TEXT NOT NULL, fetched_at TEXT NOT NULL)"
+            )
+
+    def get(self, ip: str) -> VTReport | None:
+        with sqlite3.connect(self.path) as c:
+            row = c.execute("SELECT report, fetched_at FROM vt_reports WHERE ip=?", (ip,)).fetchone()
+        if not row:
+            return None
+        fetched_at = datetime.fromisoformat(row[1])
+        if datetime.now(timezone.utc) - fetched_at > self.ttl:
+            return None
+        return VTReport.model_validate_json(row[0]).model_copy(update={"cached": True})
+
+    def put(self, report: VTReport) -> None:
+        with sqlite3.connect(self.path) as c:
+            c.execute(
+                "INSERT OR REPLACE INTO vt_reports VALUES (?, ?, ?)",
+                (report.indicator, report.model_dump_json(), (report.looked_up_at or datetime.now(timezone.utc)).isoformat()),
+            )
+
+
+class RateBudget:
+    """Local request budget (sliding 60-second window). The free VirusTotal API
+    allows 4 requests per minute; set VT_REQUESTS_PER_MINUTE for other plans."""
+
+    def __init__(self, per_minute: int | None = None):
+        self.per_minute = per_minute if per_minute is not None else int(os.getenv("VT_REQUESTS_PER_MINUTE", "4"))
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        if self.per_minute <= 0:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            while self._calls and now - self._calls[0] >= 60:
+                self._calls.popleft()
+            if len(self._calls) >= self.per_minute:
+                return False
+            self._calls.append(now)
+            return True
+
+
 class VirusTotalClient:
     BASE_URL = "https://www.virustotal.com/api/v3"
 
@@ -26,11 +85,26 @@ class VirusTotalClient:
         self,
         api_key: str | None = None,
         mock: bool = False,
+        cache: VTCache | None = None,
+        budget: RateBudget | None = None,
     ) -> None:
         self.api_key = (api_key or os.getenv("VT_API_KEY") or "").strip()
         self.mock = mock
+        self.cache = cache
+        self.budget = budget or RateBudget()
+
+    def is_cached(self, ip: str) -> bool:
+        return self.mock or (self.cache is not None and self.cache.get(ip) is not None)
 
     def lookup(self, ioc: IOCClassification) -> VTReport:
+        report = self._lookup(ioc)
+        if report.looked_up_at is None and report.queried:
+            report = report.model_copy(update={"looked_up_at": datetime.now(timezone.utc)})
+        if self.cache is not None and not self.mock and report.queried and not report.error and not report.cached:
+            self.cache.put(report)
+        return report
+
+    def _lookup(self, ioc: IOCClassification) -> VTReport:
         if ioc.indicator_type != "ip":
             return VTReport(
                 queried=False,
@@ -54,6 +128,22 @@ class VirusTotalClient:
                 error="VT_API_KEY is not configured.",
             )
 
+        if self.cache is not None:
+            cached = self.cache.get(ioc.indicator)
+            if cached is not None:
+                return cached
+
+        if not self.budget.try_acquire():
+            return VTReport(
+                queried=False,
+                indicator=ioc.indicator,
+                error="Local VirusTotal request budget is used up for this minute; lookup deferred.",
+            )
+
+        return self._fetch(ioc)
+
+    def _fetch(self, ioc: IOCClassification) -> VTReport:
+        """The actual HTTP request to VirusTotal."""
         headers = {"x-apikey": self.api_key, "accept": "application/json"}
         try:
             with httpx.Client(timeout=20.0) as client:

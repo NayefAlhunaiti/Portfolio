@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -10,11 +11,28 @@ from .service import IOCNexusService
 from .smart_service import SmartAnalysisService
 from .vt_client import has_real_api_key
 
-load_dotenv(); DEFAULT_MODEL_PATH = "artifacts/ml/model_bundle.joblib"
+load_dotenv()
+# The model path is fixed by configuration, never by request parameters:
+# joblib files can run code when loaded, so callers must not choose which file is loaded.
+MODEL_PATH = os.getenv("IOC_NEXUS_MODEL_PATH", "artifacts/ml/model_bundle.joblib")
+_services: dict[bool, SmartAnalysisService] = {}
+_base_services: dict[bool, IOCNexusService] = {}
+
+
+def _smart(mock_vt: bool) -> SmartAnalysisService:
+    if mock_vt not in _services:
+        _services[mock_vt] = SmartAnalysisService(mock_vt=mock_vt, model_path=MODEL_PATH)
+    return _services[mock_vt]
+
+
+def _base(mock_vt: bool) -> IOCNexusService:
+    if mock_vt not in _base_services:
+        _base_services[mock_vt] = IOCNexusService(mock_vt=mock_vt)
+    return _base_services[mock_vt]
 app = FastAPI(
     title="IOC Nexus Threat Intelligence Platform",
-    version="1.0.0",
-    description="VirusTotal checks public IP addresses only. Local ML detects attack behavior and promotes observed public IPs into candidate IOCs requiring analyst approval.",
+    version="1.2.0",
+    description="VirusTotal checks public IP addresses only. A MITRE ATT&CK tactic model trained on UWF-ZeekData classifies network flows; high or critical public IPs become candidate IOCs requiring analyst approval.",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -62,7 +80,7 @@ def home():
     """
 
 @app.get("/health")
-def health(): return {"status": "ok", "version": "1.0.0"}
+def health(): return {"status": "ok", "version": "1.2.0"}
 
 @app.get("/virustotal/status")
 def virustotal_status():
@@ -75,15 +93,22 @@ def virustotal_status():
     }
 
 @app.get("/model/status")
-def model_status(model_path: str = Query(default=DEFAULT_MODEL_PATH)):
-    path = Path(model_path); return {"available": path.exists(), "model_path": str(path), "message": "Dual severity/attack model is ready." if path.exists() else "Model not found. Train locally first."}
+def model_status():
+    path = Path(MODEL_PATH); return {"available": path.exists(), "model_path": str(path), "message": "ATT&CK tactic model is ready." if path.exists() else "Model not found. Download UWF data and train first (see README)."}
 
 @app.post("/analyze", response_model=AnalysisResult)
-def analyze(incident: IncidentInput, mock_vt: bool = Query(default=False)): return IOCNexusService(mock_vt=mock_vt).analyze(incident)
+def analyze(incident: IncidentInput, mock_vt: bool = Query(default=False)):
+    incident = incident.model_copy(update={"observation_source": "api"})
+    return _base(mock_vt).analyze(incident)
 
 @app.post("/detect-attack", response_model=SmartAnalysisResult)
-def detect_attack(incident: IncidentInput, mock_vt: bool = Query(default=False), model_path: str = Query(default=DEFAULT_MODEL_PATH)):
-    return SmartAnalysisService(mock_vt=mock_vt, model_path=model_path).analyze(incident)
+def detect_attack(incident: IncidentInput, mock_vt: bool = Query(default=False)):
+    incident = incident.model_copy(update={"observation_source": "api"})
+    try:
+        return _smart(mock_vt).analyze(incident)
+    except RuntimeError as exc:
+        # VirusTotal did not answer: report it instead of a 500 error.
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 @app.get("/iocs", response_model=list[CandidateIOC])
 def list_iocs(status: str = Query(default="candidate", pattern="^(candidate|approved|rejected)$"), limit: int = Query(default=100, ge=1, le=500)):
@@ -117,6 +142,6 @@ def collector_results(limit: int = Query(default=50, ge=1, le=500)):
     if not path.exists(): return []
     rows=[]
     for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
-        try: rows.append(__import__("json").loads(line))
+        try: rows.append(json.loads(line))
         except ValueError: pass
     return list(reversed(rows))

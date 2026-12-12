@@ -6,3 +6,4 @@ python-dotenv>=1.0,<2
 pytest>=8.3,<9
 pandas>=2.2,<3
 streamlit>=1.59,<2
+tzdata>=2024.1; sys_platform == "win32"

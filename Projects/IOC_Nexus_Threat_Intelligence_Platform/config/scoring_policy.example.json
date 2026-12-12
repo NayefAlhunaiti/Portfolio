@@ -1,0 +1,9 @@
+{
+  "version": "overview-v1",
+  "weights": {"D": 0.30, "P": 0.20, "C": 0.20, "T": 0.15, "H": 0.10, "L": 0.05},
+  "thresholds": [25, 50, 75],
+  "detection_scale": 5.0,
+  "reputation_scale": 15.0,
+  "consensus_full_at": 0.10,
+  "recency_half_life_days": 30.0
+}

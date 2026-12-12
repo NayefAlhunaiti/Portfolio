@@ -15,6 +15,7 @@ data/processed_logs/
 data/failed_logs/
 
 data/generated/
+data/attack/
 
 artifacts/
 .streamlit/secrets.toml

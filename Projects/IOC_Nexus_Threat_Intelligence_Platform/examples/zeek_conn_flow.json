@@ -1,0 +1,21 @@
+{
+  "ts": 1765540800.12,
+  "uid": "CExample0001",
+  "id.orig_h": "10.20.5.14",
+  "id.orig_p": 51445,
+  "id.resp_h": "45.155.205.233",
+  "id.resp_p": 445,
+  "proto": "tcp",
+  "duration": 0.0001,
+  "orig_bytes": 0,
+  "resp_bytes": 0,
+  "conn_state": "S0",
+  "history": "S",
+  "orig_pkts": 1,
+  "orig_ip_bytes": 44,
+  "resp_pkts": 0,
+  "resp_ip_bytes": 0,
+  "missed_bytes": 0,
+  "local_orig": true,
+  "local_resp": false
+}

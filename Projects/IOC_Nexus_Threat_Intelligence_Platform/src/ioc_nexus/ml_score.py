@@ -1,43 +1,75 @@
+"""Score a network flow with the trained ATT&CK tactic model.
+
+    python -m ioc_nexus.ml_score --input examples/zeek_conn_flow.json
+"""
 from __future__ import annotations
 
-import argparse, json
+import argparse
+import json
 from pathlib import Path
 from typing import Any, Mapping
+
 import joblib
-import pandas as pd
-from .ml_pipeline import BOOLEAN_FEATURES, MODEL_FEATURES, _to_bool
+
+from .attack_kb import load_kb
+from .flow_features import to_frame
+
+_BUNDLE_CACHE: dict[str, tuple[float, Any]] = {}
 
 
-def _one(model, encoder, frame):
-    probabilities = model.predict_proba(frame)[0]
-    index = int(model.predict(frame)[0])
-    return str(encoder.inverse_transform([index])[0]), float(max(probabilities)), {str(label): round(float(p), 6) for label, p in zip(encoder.classes_, probabilities)}
-
-
-def score_payload(model_path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+def load_bundle(model_path: str | Path):
+    """Load the model bundle once and reuse it until the file changes on disk."""
     path = Path(model_path)
-    if not path.exists(): raise FileNotFoundError(f"Trained model not found: {path}")
+    if not path.exists():
+        raise FileNotFoundError(f"Trained model not found: {path}")
+    key = str(path.resolve())
+    mtime = path.stat().st_mtime
+    cached = _BUNDLE_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return cached[1]
     bundle = joblib.load(path)
-    missing = sorted(set(MODEL_FEATURES) - set(payload))
-    if missing: raise ValueError(f"Input missing model fields: {missing}")
-    record = {f: payload[f] for f in MODEL_FEATURES}
-    for f in BOOLEAN_FEATURES: record[f] = int(_to_bool(record[f]))
-    frame = pd.DataFrame([record])
-    sev, sev_conf, sev_probs = _one(bundle["severity_model"], bundle["severity_label_encoder"], frame)
-    attack, attack_conf, attack_probs = _one(bundle["attack_model"], bundle["attack_label_encoder"], frame)
+    if bundle.get("kind") != "attack_tactic_flow_model":
+        raise ValueError(
+            f"{path} is not an ATT&CK tactic model. Retrain with: python -m ioc_nexus.ml_pipeline"
+        )
+    _BUNDLE_CACHE[key] = (mtime, bundle)
+    return bundle
+
+
+def score_flow(model_path: str | Path, flow: Mapping[str, Any]) -> dict[str, Any]:
+    bundle = load_bundle(model_path)
+    kb = load_kb()
+    model, encoder = bundle["model"], bundle["label_encoder"]
+    frame = to_frame([flow])
+    probabilities = model.predict_proba(frame)[0]
+    labels = [str(c) for c in encoder.classes_]
+    probs = {label: round(float(p), 6) for label, p in zip(labels, probabilities)}
+    best = max(probs, key=probs.get)
+    info = kb.describe(best)
     return {
-        "predicted_severity": sev, "severity_confidence": round(sev_conf, 6), "severity_probabilities": sev_probs,
-        "predicted_attack": attack, "attack_confidence": round(attack_conf, 6), "attack_probabilities": attack_probs,
-        "severity_selected_model": bundle["severity_selected_model"], "attack_selected_model": bundle["attack_selected_model"], "trained_at": bundle["trained_at"],
-        "warning": "Synthetic-data proof of concept; analyst approval is required before an IOC is trusted.",
+        "predicted_label": best,
+        "tactic_id": info["id"],
+        "tactic_name": info["name"],
+        "tactic_url": info["url"],
+        "confidence": probs[best],
+        "detection_confidence": round(1.0 - probs.get("benign", 0.0), 6),
+        "probabilities": probs,
+        "tactic_names": {label: kb.describe(label)["name"] for label in labels},
+        "selected_model": bundle["selected_model"],
+        "trained_at": bundle["trained_at"],
+        "attack_version": bundle.get("attack_version"),
+        "supported_tactics": [c["label"] for c in bundle["classes"] if c["label"] != "benign"],
     }
 
 
-def score_record(model_path, input_path): return score_payload(model_path, json.loads(Path(input_path).read_text(encoding="utf-8")))
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Predict the ATT&CK tactic of one Zeek conn record.")
+    parser.add_argument("--model", default="artifacts/ml/model_bundle.joblib")
+    parser.add_argument("--input", required=True, help="JSON file with one Zeek conn record")
+    args = parser.parse_args()
+    record = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    print(json.dumps(score_flow(args.model, record), indent=2))
 
-def main():
-    parser = argparse.ArgumentParser(); parser.add_argument("--model", default="artifacts/ml/model_bundle.joblib"); parser.add_argument("--input", required=True)
-    args = parser.parse_args(); print(json.dumps(score_record(args.model, args.input), indent=2))
 
-
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    main()
